@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="lt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grinčo trukdis Nr. 9: Žalias rūkas</title>
+<meta name="claude:search" content="Grinčo trukdis 9 Žalias rūkas kalėdinis naršyklės žaidimas elfas teleportas">
+<style>
+  :root { --bg:#0d1b2a; --panel:#13263b; --txt:#eaf2ff; --acc:#7ee05a; --red:#e2463d; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:radial-gradient(circle at 50% 0%, #1d3a5c, var(--bg) 70%); color:var(--txt);
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; min-height:100vh; }
+  #wrap { max-width:980px; margin:0 auto; padding:14px; }
+  h1 { margin:4px 0 2px; font-size:1.5rem; }
+  h1 span { color:var(--acc); }
+  .sub { margin:0 0 10px; opacity:.8; font-size:.95rem; }
+  #hud { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px; }
+  .chip { background:var(--panel); padding:6px 12px; border-radius:999px; font-size:.9rem; }
+  .chip b { color:var(--acc); }
+  canvas { width:100%; height:auto; display:block; border-radius:14px; background:#dfe9f3;
+           box-shadow:0 10px 30px rgba(0,0,0,.45); touch-action:none; }
+  #controls { display:flex; flex-wrap:wrap; gap:14px; align-items:center; margin-top:10px;
+              background:var(--panel); padding:10px 14px; border-radius:12px; }
+  button { background:#24476d; color:var(--txt); border:0; padding:8px 14px; border-radius:8px;
+           font-size:.9rem; cursor:pointer; }
+  button:hover { background:#2f5b8a; }
+  button.on { background:#3d7a2c; }
+  label { font-size:.85rem; display:flex; align-items:center; gap:6px; }
+  input[type=range] { width:110px; }
+  #touch { display:none; margin-top:10px; justify-content:center; }
+  #touch .pad { display:grid; grid-template-columns:repeat(3,62px); grid-template-rows:repeat(2,62px); gap:6px; }
+  #touch button { font-size:1.5rem; padding:0; }
+  @media (pointer:coarse) { #touch { display:flex; } }
+  .help { font-size:.85rem; opacity:.75; margin-top:8px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>Grinčo trukdis Nr. 9: <span>Žalias rūkas</span></h1>
+  <p class="sub">Grinčas paleido žalią rūką. Nuvesk elfą iki eglutės. Jei įlįsi į rūką, būsi teleportuotas atgal į pradžią!</p>
+
+  <div id="hud">
+    <div class="chip">Lygis: <b id="hLevel">1</b>/3 · <span id="hName"></span></div>
+    <div class="chip">Laikas: <b id="hTime">0.0</b> s</div>
+    <div class="chip">Teleportai: <b id="hTp">0</b></div>
+    <div class="chip">Rekordas: <b id="hBest">–</b></div>
+  </div>
+
+  <canvas id="c" width="960" height="560"></canvas>
+
+  <div id="controls">
+    <button id="bRestart">↺ Lygis iš naujo</button>
+    <button id="bBounds">Rodyti rūko ribas</button>
+    <label>Rūko greitis <input id="sSpeed" type="range" min="0.5" max="2" step="0.1" value="1"> <span id="vSpeed">1.0×</span></label>
+    <label>Rūko tankis <input id="sDense" type="range" min="0.5" max="2" step="0.25" value="1"> <span id="vDense">1.0×</span></label>
+  </div>
+
+  <div id="touch">
+    <div class="pad">
+      <span></span><button data-k="up">▲</button><span></span>
+      <button data-k="left">◀</button><button data-k="down">▼</button><button data-k="right">▶</button>
+    </div>
+  </div>
+
+  <p class="help">Valdymas: rodyklės arba WASD · Tarpas / spustelėjimas – pradėti ar tęsti · Pradžios ir eglutės zonose rūko nebūna.</p>
+</div>
+
+<script>
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+const START = { x: 70, y: H / 2, r: 52 };
+const GOAL  = { x: W - 75, y: H / 2, r: 44 };
+const FOG_MIN_X = START.x + START.r + 50;
+const FOG_MAX_X = GOAL.x - GOAL.r - 50;
+
+const LEVELS = [
+  { name: 'Lengvas rūkas',      clouds: 3, speed: 45, pulse: 0,    vents: 0, ventEvery: 0 },
+  { name: 'Pulsuojantis rūkas', clouds: 4, speed: 60, pulse: 0.35, vents: 0, ventEvery: 0 },
+  { name: 'Grinčo kaminai',     clouds: 3, speed: 60, pulse: 0.25, vents: 3, ventEvery: 2.4 },
+];
+
+let levelIdx = 0;
+let state = 'intro';          // intro | play | won | done
+let player, clouds, vents, particles, time, teleports, invuln, flash;
+let showBounds = false;
+let speedMul = 1, denseMul = 1;
+const keys = { up:false, down:false, left:false, right:false };
+
+// dekoracijos (sugeneruojamos vieną kartą)
+const trees = [];
+for (let i = 0; i < 26; i++) {
+  const top = Math.random() < 0.5;
+  trees.push({ x: 20 + Math.random() * (W - 40), y: top ? 10 + Math.random() * 45 : H - 15 - Math.random() * 45, s: 0.6 + Math.random() * 0.5 });
+}
+trees.sort((a, b) => a.y - b.y);
+const flakes = Array.from({ length: 70 }, () => ({ x: Math.random() * W, y: Math.random() * H, v: 15 + Math.random() * 30, r: 1 + Math.random() * 2 }));
+
+// ---------- rekordai ----------
+function bestKey(i) { return 'grinco-rukas-best-' + i; }
+function getBest(i) { try { return localStorage.getItem(bestKey(i)); } catch (e) { return null; } }
+function setBest(i, v) { try { localStorage.setItem(bestKey(i), v); } catch (e) {} }
+
+// ---------- rūkas ----------
+function makeCloud(x, y, vx, vy, size, opts = {}) {
+  const puffs = [];
+  const n = 5 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + Math.random() * 0.5;
+    const d = i === 0 ? 0 : size * (0.35 + Math.random() * 0.35);
+    puffs.push({ dx: Math.cos(a) * d, dy: Math.sin(a) * d, r: size * (0.45 + Math.random() * 0.25), ph: Math.random() * 6.28 });
+  }
+  return { x, y, vx, vy, size, puffs, pulsePh: Math.random() * 6.28,
+           life: opts.life ?? Infinity, age: 0, vent: !!opts.vent };
+}
+
+function cloudScale(c, lv) {
+  return 1 + lv.pulse * Math.sin(time * 1.6 + c.pulsePh);
+}
+function cloudAlpha(c) {
+  if (!c.vent) return 1;
+  const fadeIn = Math.min(1, c.age / 0.6);
+  const fadeOut = Math.min(1, (c.life - c.age) / 0.8);
+  return Math.max(0, Math.min(fadeIn, fadeOut));
+}
+
+function startLevel() {
+  const lv = LEVELS[levelIdx];
+  player = { x: START.x, y: START.y, r: 14, speed: 190, face: 1, step: 0 };
+  clouds = []; particles = []; vents = [];
+  time = 0; teleports = 0; invuln = 0; flash = 0;
+  const count = Math.max(1, Math.round(lv.clouds * denseMul));
+  const span = FOG_MAX_X - FOG_MIN_X;
+  for (let i = 0; i < count; i++) {
+    const x = FOG_MIN_X + span * ((i + 0.5) / count);
+    const y = 110 + Math.random() * (H - 220);
+    const ang = Math.random() * Math.PI * 2;
+    const sp = lv.speed * (0.7 + Math.random() * 0.6);
+    clouds.push(makeCloud(x, y, Math.cos(ang) * sp, Math.sin(ang) * sp, 62 + Math.random() * 18));
+  }
+  for (let i = 0; i < lv.vents; i++) {
+    const top = i % 2 === 0;
+    vents.push({ x: FOG_MIN_X + span * ((i + 0.5) / lv.vents), top, timer: 0.5 + i * 0.8 });
+  }
+  updateHud();
+}
+
+function teleport() {
+  for (let i = 0; i < 26; i++) {
+    const a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 140;
+    particles.push({ x: player.x, y: player.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.7, max: 0.7, col: '120,230,80' });
+  }
+  player.x = START.x; player.y = START.y;
+  for (let i = 0; i < 20; i++) {
+    const a = Math.random() * Math.PI * 2;
+    particles.push({ x: START.x + Math.cos(a) * 40, y: START.y + Math.sin(a) * 40, vx: -Math.cos(a) * 70, vy: -Math.sin(a) * 70, life: 0.55, max: 0.55, col: '255,255,255' });
+  }
+  teleports++; invuln = 1.0; flash = 0.35;
+  updateHud();
+}
+
+function inFog() {
+  const lv = LEVELS[levelIdx];
+  for (const c of clouds) {
+    const a = cloudAlpha(c);
+    if (a < 0.5) continue;
+    const s = cloudScale(c, lv) * a;
+    for (const p of c.puffs) {
+      const px = c.x + p.dx * s, py = c.y + p.dy * s;
+      const rr = p.r * s * 0.78 + player.r * 0.4;
+      if ((player.x - px) ** 2 + (player.y - py) ** 2 < rr * rr) return true;
+    }
+  }
+  return false;
+}
+
+// ---------- atnaujinimas ----------
+function update(dt) {
+  const lv = LEVELS[levelIdx];
+  // sniegas visada krenta
+  for (const f of flakes) { f.y += f.v * dt; f.x += Math.sin((f.y + f.x) * 0.02) * 10 * dt; if (f.y > H) { f.y = -5; f.x = Math.random() * W; } }
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.94; p.vy *= 0.94; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  if (state !== 'play') return;
+
+  time += dt;
+  invuln = Math.max(0, invuln - dt);
+  flash = Math.max(0, flash - dt);
+
+  // elfas
+  let mx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  let my = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+  if (mx || my) {
+    const l = Math.hypot(mx, my); mx /= l; my /= l;
+    player.x += mx * player.speed * dt; player.y += my * player.speed * dt;
+    player.step += dt * 10;
+    if (mx) player.face = Math.sign(mx);
+  }
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x));
+  player.y = Math.max(player.r + 4, Math.min(H - player.r - 4, player.y));
+
+  // rūko debesys
+  for (const c of clouds) {
+    c.age += dt;
+    c.x += c.vx * speedMul * dt; c.y += c.vy * speedMul * dt;
+    if (!c.vent) {
+      const m = c.size * 0.6;
+      if (c.x < FOG_MIN_X + m) { c.x = FOG_MIN_X + m; c.vx = Math.abs(c.vx); }
+      if (c.x > FOG_MAX_X - m) { c.x = FOG_MAX_X - m; c.vx = -Math.abs(c.vx); }
+      if (c.y < m)     { c.y = m;     c.vy = Math.abs(c.vy); }
+      if (c.y > H - m) { c.y = H - m; c.vy = -Math.abs(c.vy); }
+    }
+    for (const p of c.puffs) p.ph += dt;
+  }
+  clouds = clouds.filter(c => c.age < c.life);
+
+  // Grinčo kaminai
+  for (const v of vents) {
+    v.timer -= dt * speedMul;
+    if (v.timer <= 0) {
+      v.timer = lv.ventEvery * (0.8 + Math.random() * 0.4);
+      const sp = (90 + Math.random() * 40);
+      const y = v.top ? 30 : H - 30;
+      const life = (H - 40) / sp / speedMul;
+      clouds.push(makeCloud(v.x, y, (Math.random() - 0.5) * 30, v.top ? sp : -sp, 40 + Math.random() * 12, { vent: true, life }));
+    }
+  }
+
+  // susidūrimas
+  const safe = Math.hypot(player.x - START.x, player.y - START.y) < START.r;
+  if (!safe && invuln <= 0 && inFog()) teleport();
+
+  // tikslas
+  if (Math.hypot(player.x - GOAL.x, player.y - GOAL.y) < GOAL.r) {
+    const prev = getBest(levelIdx);
+    const score = time.toFixed(1) + ' s / ' + teleports + ' tp';
+    const better = !prev || (teleports < +prev.split('|')[1]) || (teleports === +prev.split('|')[1] && time < +prev.split('|')[0]);
+    if (better) setBest(levelIdx, time.toFixed(1) + '|' + teleports);
+    state = levelIdx === LEVELS.length - 1 ? 'done' : 'won';
+    for (let i = 0; i < 40; i++) {
+      const a = Math.random() * Math.PI * 2, s = 50 + Math.random() * 160;
+      particles.push({ x: GOAL.x, y: GOAL.y - 20, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1.2, max: 1.2, col: ['255,215,0', '226,70,61', '255,255,255'][i % 3] });
+    }
+  }
+  updateHud();
+}
+
+// ---------- piešimas ----------
+function drawTree(x, y, s) {
+  ctx.fillStyle = '#5b3a1e'; ctx.fillRect(x - 3 * s, y, 6 * s, 10 * s);
+  ctx.fillStyle = '#1f6b3a';
+  for (let i = 0; i < 3; i++) {
+    const w = (26 - i * 6) * s, ty = y - i * 12 * s;
+    ctx.beginPath(); ctx.moveTo(x - w / 2, ty + 2 * s); ctx.lineTo(x + w / 2, ty + 2 * s); ctx.lineTo(x, ty - 16 * s); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  ctx.beginPath(); ctx.moveTo(x - 4 * s, y - 26 * s); ctx.lineTo(x + 4 * s, y - 26 * s); ctx.lineTo(x, y - 40 * s); ctx.closePath(); ctx.fill();
+}
+
+function drawGoal() {
+  const g = GOAL;
+  ctx.fillStyle = 'rgba(255,215,0,.16)'; ctx.beginPath(); ctx.arc(g.x, g.y, g.r, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,215,0,.6)'; ctx.setLineDash([6, 6]); ctx.lineWidth = 2; ctx.stroke(); ctx.setLineDash([]);
+  // didelė eglutė
+  ctx.fillStyle = '#5b3a1e'; ctx.fillRect(g.x - 6, g.y + 18, 12, 14);
+  ctx.fillStyle = '#17803d';
+  for (let i = 0; i < 4; i++) {
+    const w = 64 - i * 13, ty = g.y + 20 - i * 15;
+    ctx.beginPath(); ctx.moveTo(g.x - w / 2, ty); ctx.lineTo(g.x + w / 2, ty); ctx.lineTo(g.x, ty - 24); ctx.closePath(); ctx.fill();
+  }
+  const cols = ['#e2463d', '#ffd700', '#4fc3f7', '#ff8a65'];
+  for (let i = 0; i < 9; i++) {
+    const bx = g.x + Math.sin(i * 2.3) * (22 - i * 2), by = g.y + 12 - i * 7;
+    ctx.fillStyle = cols[i % 4]; ctx.globalAlpha = 0.6 + 0.4 * Math.sin(time * 3 + i);
+    ctx.beginPath(); ctx.arc(bx, by, 3, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawStar(g.x, g.y - 62, 8);
+}
+function drawStar(x, y, r) {
+  ctx.fillStyle = '#ffd700'; ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); }
+  ctx.closePath(); ctx.fill();
+}
+
+function drawStart() {
+  const s = START;
+  const pulse = 1 + 0.05 * Math.sin(time * 4);
+  ctx.fillStyle = 'rgba(79,195,247,.18)'; ctx.beginPath(); ctx.arc(s.x, s.y, s.r * pulse, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(79,195,247,.7)'; ctx.lineWidth = 2; ctx.setLineDash([5, 5]); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = '#1e4d73'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
+  ctx.fillText('PRADŽIA', s.x, s.y + s.r + 14);
+}
+
+function drawVent(v) {
+  const y = v.top ? 0 : H;
+  ctx.fillStyle = '#2d3b2a';
+  ctx.fillRect(v.x - 16, v.top ? y : y - 22, 32, 22);
+  ctx.fillStyle = '#4b6b3f';
+  ctx.fillRect(v.x - 20, v.top ? y + 18 : y - 26, 40, 8);
+  if (v.timer < 0.6) { // įspėjimas prieš išpučiant
+    ctx.fillStyle = `rgba(126,224,90,${0.4 + 0.4 * Math.sin(time * 25)})`;
+    ctx.beginPath(); ctx.arc(v.x, v.top ? y + 34 : y - 34, 7, 0, 7); ctx.fill();
+  }
+}
+
+function drawCloud(c) {
+  const lv = LEVELS[levelIdx];
+  const a = cloudAlpha(c);
+  if (a <= 0) return;
+  const s = cloudScale(c, lv) * a;
+  for (const p of c.puffs) {
+    const wob = Math.sin(p.ph * 1.3) * 4;
+    const px = c.x + p.dx * s + wob, py = c.y + p.dy * s + Math.cos(p.ph) * 3;
+    const r = p.r * s * 1.25;
+    const g = ctx.createRadialGradient(px, py, 0, px, py, r);
+    g.addColorStop(0, `rgba(110,210,70,${0.55 * a})`);
+    g.addColorStop(0.55, `rgba(80,180,50,${0.35 * a})`);
+    g.addColorStop(1, 'rgba(60,150,40,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(px, py, r, 0, 7); ctx.fill();
+  }
+  if (showBounds) {
+    ctx.strokeStyle = a >= 0.5 ? 'rgba(200,0,0,.8)' : 'rgba(120,120,120,.6)'; ctx.lineWidth = 1.5;
+    for (const p of c.puffs) {
+      ctx.beginPath(); ctx.arc(c.x + p.dx * s, c.y + p.dy * s, p.r * s * 0.78, 0, 7); ctx.stroke();
+    }
+  }
+}
+
+function drawElf() {
+  const p = player;
+  if (invuln > 0 && Math.floor(invuln * 12) % 2 === 0) return;
+  const bob = Math.sin(p.step) * 2;
+  ctx.save(); ctx.translate(p.x, p.y + bob); ctx.scale(p.face, 1);
+  ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.beginPath(); ctx.ellipse(0, 16 - bob, 12, 4, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c62f28'; ctx.beginPath(); ctx.roundRect(-10, -2, 20, 17, 5); ctx.fill();      // kūnas
+  ctx.fillStyle = '#fff'; ctx.fillRect(-10, 11, 20, 4);
+  ctx.fillStyle = '#f3c9a3'; ctx.beginPath(); ctx.arc(0, -8, 8, 0, 7); ctx.fill();               // galva
+  ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(3, -9, 1.4, 0, 7); ctx.fill();
+  ctx.fillStyle = '#c62f28'; ctx.beginPath(); ctx.moveTo(-9, -12); ctx.lineTo(9, -12); ctx.lineTo(-6, -28); ctx.closePath(); ctx.fill(); // kepurė
+  ctx.fillStyle = '#fff'; ctx.fillRect(-9, -14, 18, 3);
+  ctx.beginPath(); ctx.arc(-6, -28, 3, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function overlay(title, lines) {
+  ctx.fillStyle = 'rgba(10,25,40,.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+  ctx.font = 'bold 34px system-ui'; ctx.fillText(title, W / 2, H / 2 - 50);
+  ctx.font = '17px system-ui';
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, H / 2 - 8 + i * 28));
+}
+
+function draw() {
+  // žemė
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#eef4fa'); g.addColorStop(1, '#d4e2ef');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // takas
+  ctx.strokeStyle = 'rgba(160,180,200,.35)'; ctx.lineWidth = 60; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(START.x, START.y);
+  ctx.bezierCurveTo(W * 0.35, H * 0.25, W * 0.65, H * 0.75, GOAL.x, GOAL.y); ctx.stroke();
+
+  for (const t of trees) drawTree(t.x, t.y, t.s);
+  drawStart();
+  drawGoal();
+  for (const v of vents) drawVent(v);
+  drawElf();
+  for (const c of clouds) drawCloud(c);
+  for (const p of particles) {
+    ctx.fillStyle = `rgba(${p.col},${p.life / p.max})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 7); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,.8)';
+  for (const f of flakes) { ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, 7); ctx.fill(); }
+
+  if (flash > 0) { ctx.fillStyle = `rgba(110,220,70,${flash})`; ctx.fillRect(0, 0, W, H); }
+  if (showBounds) {
+    ctx.strokeStyle = 'rgba(0,0,200,.7)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(player.x, player.y, player.r * 0.4, 0, 7); ctx.stroke();
+  }
+
+  const lv = LEVELS[levelIdx];
+  if (state === 'intro') {
+    const extra = levelIdx === 0 ? 'Rūkas lėtai slenka per lauką.'
+                : levelIdx === 1 ? 'Rūkas pulsuoja – tai išsipučia, tai susitraukia.'
+                : 'Grinčo kaminai pučia rūką skersai kelio. Mirksi žalia lemputė – tuoj pūs!';
+    overlay(`${levelIdx + 1} lygis: ${lv.name}`, [extra, 'Palietei rūką – grįžti į pradžią.', 'Spausk tarpą arba spustelėk, kad pradėtum']);
+  } else if (state === 'won') {
+    overlay('Pavyko! 🎄', [`Laikas: ${time.toFixed(1)} s · Teleportų: ${teleports}`, 'Spausk tarpą – kitas lygis']);
+  } else if (state === 'done') {
+    overlay('Rūkas išsisklaidė! 🎁', [`Paskutinis lygis: ${time.toFixed(1)} s · Teleportų: ${teleports}`, 'Grinčo trukdis Nr. 9 įveiktas.', 'Spausk tarpą – žaisti iš naujo']);
+  }
+}
+
+// ---------- HUD ----------
+function updateHud() {
+  document.getElementById('hLevel').textContent = levelIdx + 1;
+  document.getElementById('hName').textContent = LEVELS[levelIdx].name;
+  document.getElementById('hTime').textContent = time.toFixed(1);
+  document.getElementById('hTp').textContent = teleports;
+  const b = getBest(levelIdx);
+  document.getElementById('hBest').textContent = b ? b.split('|')[0] + ' s / ' + b.split('|')[1] + ' tp' : '–';
+}
+
+// ---------- valdymas ----------
+function advance() {
+  if (state === 'intro') { state = 'play'; }
+  else if (state === 'won') { levelIdx++; startLevel(); state = 'intro'; }
+  else if (state === 'done') { levelIdx = 0; startLevel(); state = 'intro'; }
+}
+const KEYMAP = { ArrowUp:'up', KeyW:'up', ArrowDown:'down', KeyS:'down', ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right' };
+addEventListener('keydown', e => {
+  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if (e.code === 'Space') { advance(); e.preventDefault(); }
+});
+addEventListener('keyup', e => { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
+cv.addEventListener('pointerdown', advance);
+document.querySelectorAll('#touch button').forEach(b => {
+  const k = b.dataset.k;
+  b.addEventListener('pointerdown', e => { keys[k] = true; if (state !== 'play') advance(); e.preventDefault(); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, () => keys[k] = false));
+});
+document.getElementById('bRestart').onclick = () => { startLevel(); state = 'intro'; };
+document.getElementById('bBounds').onclick = e => { showBounds = !showBounds; e.target.classList.toggle('on', showBounds); };
+document.getElementById('sSpeed').oninput = e => { speedMul = +e.target.value; document.getElementById('vSpeed').textContent = speedMul.toFixed(1) + '×'; };
+document.getElementById('sDense').oninput = e => {
+  denseMul = +e.target.value; document.getElementById('vDense').textContent = denseMul.toFixed(2).replace(/0$/, '') + '×';
+  startLevel(); state = 'intro';
+};
+
+// ---------- ciklas ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+startLevel();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
